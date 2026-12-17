@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Классификация CIFAR-100</title>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.16.3/dist/ort.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 700px;
+    margin: 30px auto;
+    padding: 0 20px;
+    color: #222;
+  }
+  h1 { margin-top: 0; }
+  .controls {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .controls input[type="file"],
+  .controls select,
+  .controls button {
+    padding: 6px 10px;
+    font-size: 14px;
+  }
+  .canvas-wrap {
+    position: relative;
+    width: 320px;
+    height: 320px;
+    border: 1px solid #ccc;
+    background: #f5f5f5;
+    overflow: hidden;
+    cursor: grab;
+    margin-bottom: 15px;
+  }
+  .canvas-wrap:active { cursor: grabbing; }
+  canvas {
+    position: absolute;
+    top: 0; left: 0;
+    image-rendering: pixelated;
+    image-rendering: -moz-crisp-edges;
+    image-rendering: crisp-edges;
+  }
+  .sliders {
+    display: flex;
+    gap: 15px;
+    align-items: center;
+    margin-bottom: 15px;
+    flex-wrap: wrap;
+  }
+  .sliders label { display: flex; align-items: center; gap: 6px; }
+  .sliders input[type="range"] { width: 140px; }
+  .sliders button { padding: 4px 10px; }
+  .results {
+    font-size: 15px;
+    line-height: 1.6;
+  }
+  .results div { margin: 2px 0; }
+  .status {
+    color: #666;
+    font-style: italic;
+    margin: 10px 0;
+  }
+  .hint {
+    color: #555;
+    font-size: 13px;
+    margin-top: 20px;
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+
+<h1>Классификация CIFAR-100</h1>
+
+<div class="controls">
+  <input type="file" id="fileInput" accept="image/*">
+  <select id="exampleSelect">
+    <option value="">-- Пример --</option>
+  </select>
+  <button id="openExampleBtn">Открыть пример</button>
+</div>
+
+<div class="status" id="status">Загрузка модели…</div>
+
+<div class="canvas-wrap" id="canvasWrap">
+  <canvas id="canvas" width="320" height="320"></canvas>
+</div>
+
+<div class="sliders">
+  <label>X <input type="range" id="shiftX" min="-32" max="32" value="0"></label>
+  <label>Y <input type="range" id="shiftY" min="-32" max="32" value="0"></label>
+  <button id="resetShiftBtn">Сбросить сдвиг</button>
+</div>
+
+<div class="results" id="results"></div>
+
+<p class="hint">
+  Можно выбрать пример CIFAR-100 или загрузить собственное изображение.
+  Перемещайте изображение ползунками X и Y или перетаскивайте его мышью.
+</p>
+
+<script>
+// ====== НАСТРОЙКИ ======
+const CLASSES = ['aquarium_fish', 'camel', 'lobster'];
+const MEAN = [0.5, 0.5, 0.5];
+const STD  = [0.5, 0.5, 0.5];
+const INPUT_SIZE = 32;
+const MODEL_PATH = 'cifar_mlp_model.onnx';
+
+// Примеры изображений (добавь сюда свои base64 картинки)
+// Формат: { name: "Название", classIndex: 0, image: "data:image/png;base64,..." }
+const EXAMPLES = [
+  // { name: "Рыбка", classIndex: 0, image: "data:image/png;base64,..." },
+  // { name: "Верблюд", classIndex: 1, image: "data:image/png;base64,..." },
+  // { name: "Омар", classIndex: 2, image: "data:image/png;base64,..." },
+];
+
+// ====== СОСТОЯНИЕ ======
+let session = null;
+let currentImage = null; // HTMLImageElement
+let shiftX = 0, shiftY = 0;
+let isDragging = false;
+let dragStartX = 0, dragStartY = 0;
+
+// ====== ЭЛЕМЕНТЫ ======
+const fileInput      = document.getElementById('fileInput');
+const exampleSelect  = document.getElementById('exampleSelect');
+const openExampleBtn = document.getElementById('openExampleBtn');
+const canvas         = document.getElementById('canvas');
+const ctx            = canvas.getContext('2d');
+const canvasWrap     = document.getElementById('canvasWrap');
+const shiftXSlider   = document.getElementById('shiftX');
+const shiftYSlider   = document.getElementById('shiftY');
+const resetShiftBtn  = document.getElementById('resetShiftBtn');
+const resultsDiv     = document.getElementById('results');
+const statusDiv      = document.getElementById('status');
+
+// Заполняем выпадающий список примеров
+EXAMPLES.forEach((ex, i) => {
+  const opt = document.createElement('option');
+  opt.value = i;
+  opt.textContent = ex.name;
+  exampleSelect.appendChild(opt);
+});
+
+// ====== ЗАГРУЗКА МОДЕЛИ ======
+(async () => {
+  try {
+    session = await ort.InferenceSession.create(MODEL_PATH);
+    statusDiv.textContent = 'Модель загружена. Загрузите изображение.';
+  } catch (e) {
+    statusDiv.textContent = 'Ошибка загрузки модели: ' + e.message;
+    console.error(e);
+  }
+})();
+
+// ====== ОБРАБОТКА ФАЙЛА ======
+fileInput.addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => loadImage(ev.target.result);
+  reader.readAsDataURL(file);
+});
+
+// ====== ОТКРЫТИЕ ПРИМЕРА ======
+openExampleBtn.addEventListener('click', () => {
+  const idx = exampleSelect.value;
+  if (idx === '') return;
+  const ex = EXAMPLES[idx];
+  loadImage(ex.image);
+});
+
+// ====== ЗАГРУЗКА ИЗОБРАЖЕНИЯ ======
+function loadImage(src) {
+  const img = new Image();
+  img.onload = () => {
+    currentImage = img;
+    resetShift();
+    draw();
+    if (session) runInference();
+  };
+  img.onerror = () => {
+    statusDiv.textContent = 'Не удалось загрузить изображение.';
+  };
+  img.src = src;
+}
+
+// ====== ОТРИСОВКА ======
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!currentImage) return;
+
+  const scale = Math.min(canvas.width / INPUT_SIZE, canvas.height / INPUT_SIZE) * 4;
+  const w = INPUT_SIZE * scale;
+  const h = INPUT_SIZE * scale;
+  const x = (canvas.width - w) / 2 + shiftX * scale;
+  const y = (canvas.height - h) / 2 + shiftY * scale;
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(currentImage, x, y, w, h);
+}
+
+// ====== СДВИГ ======
+function updateShift() {
+  shiftX = parseInt(shiftXSlider.value);
+  shiftY = parseInt(shiftYSlider.value);
+  draw();
+  if (session && currentImage) runInference();
+}
+shiftXSlider.addEventListener('input', updateShift);
+shiftYSlider.addEventListener('input', updateShift);
+resetShiftBtn.addEventListener('click', resetShift);
+
+function resetShift() {
+  shiftX = 0; shiftY = 0;
+  shiftXSlider.value = 0;
+  shiftYSlider.value = 0;
+  draw();
+  if (session && currentImage) runInference();
+}
+
+// ====== ПЕРЕТАСКИВАНИЕ МЫШЬЮ ======
+canvasWrap.addEventListener('mousedown', (e) => {
+  isDragging = true;
+  dragStartX = e.clientX - shiftX;
+  dragStartY = e.clientY - shiftY;
+});
+window.addEventListener('mousemove', (e) => {
+  if (!isDragging) return;
+  shiftX = Math.max(-32, Math.min(32, e.clientX - dragStartX));
+  shiftY = Math.max(-32, Math.min(32, e.clientY - dragStartY));
+  shiftXSlider.value = shiftX;
+  shiftYSlider.value = shiftY;
+  draw();
+  if (session && currentImage) runInference();
+});
+window.addEventListener('mouseup', () => { isDragging = false; });
+
+// ====== ИНФЕРЕНС ======
+async function runInference() {
+  if (!session || !currentImage) return;
+
+  // 1. Рисуем исходное изображение в offscreen canvas 32x32 со сдвигом
+  const offscreen = document.createElement('canvas');
+  offscreen.width = INPUT_SIZE;
+  offscreen.height = INPUT_SIZE;
+  const octx = offscreen.getContext('2d');
+  octx.imageSmoothingEnabled = false;
+
+  const sx = shiftX; // в пикселях 32x32
+  const sy = shiftY;
+  const x = (INPUT_SIZE - INPUT_SIZE) / 2 + sx;
+  const y = (INPUT_SIZE - INPUT_SIZE) / 2 + sy;
+  octx.drawImage(currentImage, x, y, INPUT_SIZE, INPUT_SIZE);
+
+  // 2. Получаем пиксели
+  const imageData = octx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE);
+  const data = imageData.data;
+
+  // 3. Формируем тензор (1, 3, 32, 32) -> flatten в (1, 3072)
+  const flat = new Float32Array(3 * INPUT_SIZE * INPUT_SIZE);
+  for (let i = 0; i < INPUT_SIZE * INPUT_SIZE; i++) {
+    const r = data[i * 4 + 0] / 255;
+    const g = data[i * 4 + 1] / 255;
+    const b = data[i * 4 + 2] / 255;
+    flat[i]                    = (r - MEAN[0]) / STD[0]; // R
+    flat[INPUT_SIZE*INPUT_SIZE + i] = (g - MEAN[1]) / STD[1]; // G
+    flat[2*INPUT_SIZE*INPUT_SIZE + i] = (b - MEAN[2]) / STD[2]; // B
+  }
+
+  // 4. Запускаем модель
+  const tensor = new ort.Tensor('float32', flat, [1, 3072]);
+  const feeds = { [session.inputNames[0]]: tensor };
+  const results = await session.run(feeds);
+  const outputName = session.outputNames[0];
+  const logits = results[outputName].data;
+
+  // 5. Softmax
+  const maxLogit = Math.max(...logits);
+  const exps = logits.map(v => Math.exp(v - maxLogit));
+  const sum = exps.reduce((a, b) => a + b, 0);
+  const probs = exps.map(v => v / sum);
+
+  // 6. Сортируем по убыванию
+  const indexed = probs.map((p, i) => ({ p, i }));
+  indexed.sort((a, b) => b.p - a.p);
+
+  // 7. Вывод
+  resultsDiv.innerHTML = indexed.map(({ p, i }) =>
+    `${CLASSES[i]} — ${(p * 100).toFixed(1)}%`
+  ).join('<br>');
+}
+</script>
+
+</body>
+</html>
